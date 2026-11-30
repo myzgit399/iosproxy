@@ -1,42 +1,70 @@
 import XCTest
-import Network
 import Darwin
 @testable import ProxyCore
 
-/// End-to-end tests: a real TCP client speaks HTTP to the proxy, which forwards
+/// End-to-end tests. A real TCP client speaks HTTP to the proxy, which forwards
 /// to a real origin listener. The proxy core is pure Foundation +
-/// Network.framework, so these run on macOS in CI.
+/// Network.framework, so these run on macOS in CI and prove that bytes are
+/// actually relayed.
 final class ProxyCoreTests: XCTestCase {
 
-    // MARK: - client (plain BSD sockets, deliberately dumb)
+    // MARK: - POSIX helpers
 
-    private func talk(port: UInt16, payload: Data, timeout: TimeInterval = 10) -> Data {
-        precondition(port != 0, "port must not be 0")
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        XCTAssertGreaterThanOrEqual(fd, 0, "socket() failed")
-        guard fd >= 0 else { return Data() }
-
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
+    private func makeLoopbackAddress(port: UInt16) -> sockaddr_in {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
         addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        return addr
+    }
 
-        let rc = withUnsafePointer(to: &addr) { pointer in
+    private func withSockaddr<T>(_ addr: inout sockaddr_in, _ body: (UnsafePointer<sockaddr>) -> T) -> T {
+        withUnsafePointer(to: &addr) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1, body)
+        }
+    }
+
+    /// A port that is free right now (bound and released by the OS).
+    private func freePort() -> UInt16 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = makeLoopbackAddress(port: 0)
+        let bound = withSockaddr(&addr) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        XCTAssertEqual(bound, 0, "bind probe failed, errno=\(errno)")
+
+        var result = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &result) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                getsockname(fd, $0, &length)
             }
         }
+        let port = UInt16(bigEndian: result.sin_port)
+        close(fd)
+        XCTAssertNotEqual(port, 0, "could not obtain a free port")
+        return port
+    }
+
+    /// Send `payload` to 127.0.0.1:port and read until the peer closes.
+    private func talk(port: UInt16, payload: Data, timeout: TimeInterval = 10) -> Data {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return Data() }
+        defer { close(fd) }
+
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = makeLoopbackAddress(port: port)
+        let rc = withSockaddr(&addr) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         guard rc == 0 else {
-            print("[test] connect 127.0.0.1:\(port) failed, errno=\(errno)")
-            close(fd)
+            print("[test] connect 127.0.0.1:\(port) failed errno=\(errno)")
             return Data()
         }
-        defer { close(fd) }
 
         _ = payload.withUnsafeBytes { send(fd, $0.baseAddress, payload.count, 0) }
 
@@ -50,102 +78,95 @@ final class ProxyCoreTests: XCTestCase {
         return output
     }
 
-    private func makeQueue() -> DispatchQueue {
-        DispatchQueue(label: "test.\(UUID().uuidString)")
-    }
+    // MARK: - origin server (POSIX)
 
-    /// Ask the system for a free loopback port, and wait until the probe socket
-    /// is really released before returning it.
-    private func freePort() -> UInt16 {
-        let listener = try! NWListener(using: .tcp, on: .any)
-        let ready = DispatchSemaphore(value: 0)
-        let released = DispatchSemaphore(value: 0)
-        let queue = makeQueue()
-        var port: UInt16 = 0
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                port = listener.port?.rawValue ?? 0
-                ready.signal()
-            case .cancelled, .failed:
-                released.signal()
-            default:
-                break
-            }
-        }
-        listener.start(queue: queue)
-        _ = ready.wait(timeout: .now() + 5)
-        listener.cancel()
-        _ = released.wait(timeout: .now() + 5)
-        XCTAssertNotEqual(port, 0, "could not obtain a free port")
-        return port
-    }
-
-    /// Origin server. Records everything it receives and answers once.
     private final class Origin {
         enum ReplyWhen { case headers, firstBytes }
 
-        let listener: NWListener
-        private(set) var port: UInt16 = 0
+        let port: UInt16
+        private let listenFD: Int32
         private let response: Data
         private let replyWhen: ReplyWhen
-        private let delay: TimeInterval
-        private let queue = DispatchQueue(label: "origin.\(UUID().uuidString)")
         private let lock = NSLock()
         private var received = Data()
+        private var thread: Thread?
 
-        init(response: Data, replyWhen: ReplyWhen = .headers, delay: TimeInterval = 0) throws {
+        init(response: Data, replyWhen: ReplyWhen = .headers) throws {
             self.response = response
             self.replyWhen = replyWhen
-            self.delay = delay
-            self.listener = try NWListener(using: .tcp, on: .any)
-        }
 
-        func start() -> UInt16 {
-            let sem = DispatchSemaphore(value: 0)
-            listener.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                if case .ready = state {
-                    self.port = self.listener.port?.rawValue ?? 0
-                    sem.signal()
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw NSError(domain: "origin", code: 1) }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rc = withUnsafePointer(to: &addr) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            listener.newConnectionHandler = { [weak self] connection in
-                guard let self else { return }
-                connection.start(queue: self.queue)
-                self.pump(connection)
+            guard rc == 0, listen(fd, 8) == 0 else {
+                close(fd)
+                throw NSError(domain: "origin", code: 2)
             }
-            listener.start(queue: queue)
-            _ = sem.wait(timeout: .now() + 5)
-            return port
-        }
 
-        private func pump(_ connection: NWConnection) {
-            var replied = false
-            func reply() {
-                guard !replied else { return }
-                replied = true
-                let send = { connection.send(content: self.response, completion: .contentProcessed { _ in connection.cancel() }) }
-                if self.delay > 0 { self.queue.asyncAfter(deadline: .now() + self.delay, execute: send) } else { send() }
-            }
-            func next() {
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { chunk, _, isComplete, error in
-                    if let chunk, !chunk.isEmpty {
-                        self.lock.lock(); self.received.append(chunk); self.lock.unlock()
-                        if self.replyWhen == .firstBytes {
-                            reply()
-                        } else {
-                            self.lock.lock()
-                            let seenHeaders = self.received.range(of: Data("\r\n\r\n".utf8)) != nil
-                            self.lock.unlock()
-                            if seenHeaders { reply() }
-                        }
-                    }
-                    if isComplete || error != nil { return }
-                    next()
+            var bound = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &bound) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &length)
                 }
             }
-            next()
+            listenFD = fd
+            port = UInt16(bigEndian: bound.sin_port)
+        }
+
+        func start() {
+            let thread = Thread { [weak self] in self?.acceptLoop() }
+            self.thread = thread
+            thread.start()
+        }
+
+        func stop() { close(listenFD) }
+
+        private func acceptLoop() {
+            while true {
+                let client = accept(listenFD, nil, nil)
+                if client < 0 { return }      // listener closed
+                handle(client)
+            }
+        }
+
+        private func handle(_ fd: Int32) {
+            defer { close(fd) }
+            var tv = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let n = recv(fd, &buffer, 8192, 0)
+                if n <= 0 { break }
+                lock.lock(); received.append(contentsOf: buffer[0..<n]); lock.unlock()
+
+                let done: Bool
+                switch replyWhen {
+                case .firstBytes:
+                    done = true
+                case .headers:
+                    lock.lock()
+                    done = received.range(of: Data("\r\n\r\n".utf8)) != nil
+                    lock.unlock()
+                }
+                if done {
+                    _ = response.withUnsafeBytes { send(fd, $0.baseAddress, response.count, 0) }
+                    return
+                }
+            }
         }
 
         var request: Data { lock.lock(); defer { lock.unlock() }; return received }
@@ -177,16 +198,15 @@ final class ProxyCoreTests: XCTestCase {
         response.append(body)
 
         let origin = try Origin(response: response)
-        let originPort = origin.start()
-        defer { origin.listener.cancel() }
-        XCTAssertNotEqual(originPort, 0, "origin did not bind")
+        origin.start()
+        defer { origin.stop() }
 
         let proxyPort = freePort()
         let proxy = try startProxy(proxyPort)
         defer { proxy.stop() }
 
-        let request = Data(("GET http://127.0.0.1:\(originPort)/path?x=1 HTTP/1.1\r\n"
-            + "Host: 127.0.0.1:\(originPort)\r\n"
+        let request = Data(("GET http://127.0.0.1:\(origin.port)/path?x=1 HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:\(origin.port)\r\n"
             + "Proxy-Connection: keep-alive\r\n"
             + "Keep-Alive: timeout=5\r\n"
             + "User-Agent: proxy-test\r\n"
@@ -198,24 +218,23 @@ final class ProxyCoreTests: XCTestCase {
 
         let seen = String(decoding: origin.request, as: UTF8.self)
         XCTAssertTrue(seen.hasPrefix("GET /path?x=1 HTTP/1.1\r\n"), "absolute URL rewritten, origin saw: \(seen)")
-        XCTAssertTrue(seen.contains("Host: 127.0.0.1:\(originPort)"), "Host rewritten, origin saw: \(seen)")
+        XCTAssertTrue(seen.contains("Host: 127.0.0.1:\(origin.port)"), "Host rewritten, origin saw: \(seen)")
         XCTAssertFalse(seen.lowercased().contains("proxy-connection"), "proxy header stripped, origin saw: \(seen)")
         XCTAssertFalse(seen.lowercased().contains("keep-alive"), "hop-by-hop header stripped, origin saw: \(seen)")
         XCTAssertTrue(seen.contains("User-Agent: proxy-test"), "end-to-end headers kept, origin saw: \(seen)")
     }
 
     func testConnectEstablishesRawTunnel() throws {
-        let origin = try Origin(response: Data("TUNNEL-OK".utf8), replyWhen: .headers, delay: 0.2)
-        let originPort = origin.start()
-        defer { origin.listener.cancel() }
-        XCTAssertNotEqual(originPort, 0, "origin did not bind")
+        let origin = try Origin(response: Data("TUNNEL-OK".utf8), replyWhen: .headers)
+        origin.start()
+        defer { origin.stop() }
 
         let proxyPort = freePort()
         let proxy = try startProxy(proxyPort)
         defer { proxy.stop() }
 
-        let payload = Data(("CONNECT 127.0.0.1:\(originPort) HTTP/1.1\r\n"
-            + "Host: 127.0.0.1:\(originPort)\r\n\r\n"
+        let payload = Data(("CONNECT 127.0.0.1:\(origin.port) HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:\(origin.port)\r\n\r\n"
             + "GET / HTTP/1.1\r\nHost: x\r\n\r\n").utf8)
 
         let reply = String(decoding: talk(port: proxyPort, payload: payload), as: UTF8.self)
@@ -224,10 +243,9 @@ final class ProxyCoreTests: XCTestCase {
     }
 
     func testPipelinedBytesAfterConnectAreNotLost() throws {
-        let origin = try Origin(response: Data("PIPELINE-OK".utf8), replyWhen: .firstBytes, delay: 0.3)
-        let originPort = origin.start()
-        defer { origin.listener.cancel() }
-        XCTAssertNotEqual(originPort, 0, "origin did not bind")
+        let origin = try Origin(response: Data("PIPELINE-OK".utf8), replyWhen: .firstBytes)
+        origin.start()
+        defer { origin.stop() }
 
         let proxyPort = freePort()
         let proxy = try startProxy(proxyPort)
@@ -235,29 +253,28 @@ final class ProxyCoreTests: XCTestCase {
 
         // CONNECT and the first tunnel bytes leave in one write, exactly like a
         // TLS client. None of those bytes may be dropped.
-        let payload = Data(("CONNECT 127.0.0.1:\(originPort) HTTP/1.1\r\n"
-            + "Host: 127.0.0.1:\(originPort)\r\n\r\n"
+        let payload = Data(("CONNECT 127.0.0.1:\(origin.port) HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:\(origin.port)\r\n\r\n"
             + "PI-PAYLOAD").utf8)
 
         let reply = String(decoding: talk(port: proxyPort, payload: payload), as: UTF8.self)
         XCTAssertTrue(reply.contains("200 Connection Established"), "CONNECT returns 200, got: \(reply)")
         XCTAssertTrue(reply.contains("PIPELINE-OK"), "tunnel still carries replies, got: \(reply)")
-        XCTAssertTrue(String(decoding: origin.request, as: UTF8.self).contains("PI-PAYLOAD"),
-                      "origin received the pipelined payload")
+        let seen = String(decoding: origin.request, as: UTF8.self)
+        XCTAssertTrue(seen.contains("PI-PAYLOAD"), "origin received the pipelined payload, saw: \(seen)")
     }
 
     func testChunkedRequestBodyIsForwarded() throws {
         let origin = try Origin(response: Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".utf8))
-        let originPort = origin.start()
-        defer { origin.listener.cancel() }
-        XCTAssertNotEqual(originPort, 0, "origin did not bind")
+        origin.start()
+        defer { origin.stop() }
 
         let proxyPort = freePort()
         let proxy = try startProxy(proxyPort)
         defer { proxy.stop() }
 
-        let request = Data(("POST http://127.0.0.1:\(originPort)/upload HTTP/1.1\r\n"
-            + "Host: 127.0.0.1:\(originPort)\r\n"
+        let request = Data(("POST http://127.0.0.1:\(origin.port)/upload HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:\(origin.port)\r\n"
             + "Transfer-Encoding: chunked\r\n\r\n"
             + "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").utf8)
 
@@ -287,9 +304,8 @@ final class ProxyCoreTests: XCTestCase {
 
     func testClientCountReturnsToZero() throws {
         let origin = try Origin(response: Data("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".utf8))
-        let originPort = origin.start()
-        defer { origin.listener.cancel() }
-        XCTAssertNotEqual(originPort, 0, "origin did not bind")
+        origin.start()
+        defer { origin.stop() }
 
         let proxyPort = freePort()
         let counter = ClientCounter()
@@ -302,7 +318,7 @@ final class ProxyCoreTests: XCTestCase {
         XCTAssertTrue(proxy.isListening, "proxy failed to listen")
         defer { proxy.stop() }
 
-        _ = talk(port: proxyPort, payload: Data("GET http://127.0.0.1:\(originPort)/ HTTP/1.1\r\nHost: 127.0.0.1:\(originPort)\r\n\r\n".utf8))
+        _ = talk(port: proxyPort, payload: Data("GET http://127.0.0.1:\(origin.port)/ HTTP/1.1\r\nHost: 127.0.0.1:\(origin.port)\r\n\r\n".utf8))
 
         var last = -2
         for _ in 0..<50 {
