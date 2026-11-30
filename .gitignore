@@ -1,5 +1,7 @@
+ProxyServer.ipa
+.build/
+DerivedData/
 build/
-*.xcarchive
-*.ipa
 Payload/
-.DS_Store
+*.xcuserstate
+xcuserdata/
