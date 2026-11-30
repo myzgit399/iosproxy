@@ -114,7 +114,7 @@ final class HTTPProxyServer {
     }
 
     private func untrack(_ connection: NWConnection) {
-        lock.lock(); trackedConnections.remove(ObjectIdentifier(connection)); lock.unlock()
+        lock.lock(); trackedConnections.removeValue(forKey: ObjectIdentifier(connection)); lock.unlock()
     }
 
     private func addClient() {
