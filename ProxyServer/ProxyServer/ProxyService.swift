@@ -12,7 +12,7 @@ final class ProxyService {
     private static let defaultsPort = "port"
     private static let defaultsAllowLan = "allow_lan"
     private static let notificationID = "proxy_service"
-    private static let stopAction = "STOP_PROXY"
+    static let stopAction = "STOP_PROXY"
 
     private var server: HTTPProxyServer?
     private var keepAliveTimer: DispatchSourceTimer?

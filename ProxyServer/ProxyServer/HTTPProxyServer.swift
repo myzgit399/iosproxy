@@ -24,7 +24,7 @@ final class HTTPProxyServer {
     private let queue = DispatchQueue(label: "com.example.proxyserver.proxy", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
-    private var trackedConnections = Set<NWConnection>()
+    private var trackedConnections = Set<ObjectIdentifier>()
     private var clientCount = 0
     private var running = false
     private var generation = 0
@@ -46,10 +46,16 @@ final class HTTPProxyServer {
 
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: allowLan ? .any : .ipv4(.loopback),
-            port: endpointPort
-        )
+        if allowLan {
+            // Bind all interfaces (0.0.0.0).
+            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host("0.0.0.0"), port: endpointPort
+            )
+        } else {
+            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
+                host: .ipv4(.loopback), port: endpointPort
+            )
+        }
 
         let newListener = try NWListener(using: parameters)
 
@@ -104,11 +110,11 @@ final class HTTPProxyServer {
     // MARK: - tracking
 
     private func track(_ connection: NWConnection) {
-        lock.lock(); trackedConnections.insert(connection); lock.unlock()
+        lock.lock(); trackedConnections.insert(ObjectIdentifier(connection)); lock.unlock()
     }
 
     private func untrack(_ connection: NWConnection) {
-        lock.lock(); trackedConnections.remove(connection); lock.unlock()
+        lock.lock(); trackedConnections.remove(ObjectIdentifier(connection)); lock.unlock()
     }
 
     private func addClient() {
@@ -450,9 +456,12 @@ final class HTTPProxyServer {
                                       using: .tcp)
         track(connection)
 
-        let timer = DispatchQueue.global().schedule(after: .now() + Self.connectTimeout) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.connectTimeout)
+        timer.setEventHandler {
             if connection.state != .ready { connection.cancel() }
         }
+        timer.resume()
 
         connection.stateUpdateHandler = { state in
             switch state {
