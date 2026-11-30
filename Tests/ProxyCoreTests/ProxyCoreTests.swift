@@ -169,6 +169,7 @@ final class ProxyCoreTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.1)
         }
         XCTAssertTrue(proxy.isListening, "proxy failed to bind on port \(port): \(proxy.startErrorDescription ?? "no error reported")")
+        XCTAssertEqual(proxy.boundPort, port, "proxy bound a different port than requested")
         Thread.sleep(forTimeInterval: 0.2)
         return proxy
     }

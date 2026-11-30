@@ -30,6 +30,8 @@ final class HTTPProxyServer {
     private var listenerReady = false
     /// Last bind/start failure, kept for diagnostics (never logged).
     private(set) var startErrorDescription: String?
+    /// Port the listening socket actually bound to.
+    private(set) var boundPort: UInt16?
     private var generation = 0
 
     init(port: Int, allowLan: Bool, onClientsChanged: @escaping (Int) -> Void) {
@@ -53,17 +55,11 @@ final class HTTPProxyServer {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
 
-        let newListener: NWListener
-        if allowLan {
-            // Listen on every interface (the 0.0.0.0 equivalent).
-            newListener = try NWListener(using: parameters, on: endpointPort)
-        } else {
-            // Loopback only.
-            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
-                host: .ipv4(.loopback), port: endpointPort
-            )
-            newListener = try NWListener(using: parameters)
-        }
+        // Always bind the requested port explicitly. (`requiredLocalEndpoint`
+        // is ignored by NWListener and silently yields an ephemeral port, which
+        // would leave the proxy unreachable.) When LAN access is off, non
+        // loopback peers are rejected in `shouldAccept`.
+        let newListener = try NWListener(using: parameters, on: endpointPort)
 
         lock.lock()
         listener = newListener
@@ -76,7 +72,10 @@ final class HTTPProxyServer {
             guard let self else { return }
             switch state {
             case .ready:
-                self.lock.lock(); self.listenerReady = true; self.lock.unlock()
+                self.lock.lock()
+                self.listenerReady = true
+                self.boundPort = newListener.port?.rawValue
+                self.lock.unlock()
             case .failed(let error):
                 self.lock.lock(); self.startErrorDescription = error.localizedDescription; self.lock.unlock()
                 ProxyState.shared.updateError("启动失败：\(error.localizedDescription)")
@@ -88,6 +87,10 @@ final class HTTPProxyServer {
         }
         newListener.newConnectionHandler = { [weak self] connection in
             guard let self else { return }
+            guard self.shouldAccept(connection) else {
+                connection.cancel()
+                return
+            }
             self.queue.async {
                 guard self.isCurrentGeneration(currentGeneration) else {
                     connection.cancel()
@@ -113,6 +116,27 @@ final class HTTPProxyServer {
 
         connections.values.forEach { $0.cancel() }
         onClientsChanged(0)
+    }
+
+    /// When LAN access is disabled the proxy must behave like the Android app's
+    /// loopback-only bind, so connections from other hosts are refused.
+    private func shouldAccept(_ connection: NWConnection) -> Bool {
+        guard !allowLan else { return true }
+        switch connection.endpoint {
+        case .hostPort(let host, _):
+            switch host {
+            case .ipv4(let address):
+                return address.isLoopback
+            case .ipv6(let address):
+                return address.isLoopback
+            case .name(let name, _):
+                return name == "localhost" || name == "127.0.0.1" || name == "::1"
+            @unknown default:
+                return false
+            }
+        default:
+            return false
+        }
     }
 
     private func isCurrentGeneration(_ value: Int) -> Bool {
