@@ -1,0 +1,36 @@
+{
+  "name": "zw's Proxy",
+  "subtitle": "iOS 局域网 HTTP/HTTPS 代理",
+  "description": "把 iPhone 变成局域网 HTTP/HTTPS 代理服务器：端口可配置、CONNECT 隧道、LAN 访问开关。",
+  "iconURL": "https://myzgit399.github.io/iosproxy/icon.png",
+  "website": "https://github.com/myzgit399/iosproxy",
+  "tintColor": "#5B6EF5",
+  "apps": [
+    {
+      "name": "ProxyServer",
+      "bundleIdentifier": "com.example.proxyserver",
+      "developerName": "zw",
+      "subtitle": "iPhone 变成局域网代理服务器",
+      "localizedDescription": "HTTP/HTTPS 转发、CONNECT 隧道、端口与 LAN 访问可配置，无日志。",
+      "iconURL": "https://myzgit399.github.io/iosproxy/icon.png",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "1.0",
+          "buildVersion": "1",
+          "date": "2026-11-30",
+          "localizedDescription": "首个版本：修正连接启动、数据缓冲、端口绑定与连接关闭。",
+          "downloadURL": "https://myzgit399.github.io/iosproxy/ProxyServer.ipa",
+          "size": 139083,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "本应用作为局域网代理服务器运行，需要访问本地网络以便其他设备连接。"
+        }
+      }
+    }
+  ]
+}
