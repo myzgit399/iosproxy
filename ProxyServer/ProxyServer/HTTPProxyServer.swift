@@ -27,6 +27,9 @@ final class HTTPProxyServer {
     private var trackedConnections = [ObjectIdentifier: NWConnection]()
     private var clientCount = 0
     private var running = false
+    private var listenerReady = false
+    /// Last bind/start failure, kept for diagnostics (never logged).
+    private(set) var startErrorDescription: String?
     private var generation = 0
 
     init(port: Int, allowLan: Bool, onClientsChanged: @escaping (Int) -> Void) {
@@ -36,6 +39,9 @@ final class HTTPProxyServer {
     }
 
     var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
+
+    /// True once the listening socket has actually bound and is accepting.
+    var isListening: Bool { lock.lock(); defer { lock.unlock() }; return listenerReady }
 
     // MARK: - lifecycle
 
@@ -68,10 +74,16 @@ final class HTTPProxyServer {
         let currentGeneration = generation
         newListener.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            if case .failed(let error) = state {
+            switch state {
+            case .ready:
+                self.lock.lock(); self.listenerReady = true; self.lock.unlock()
+            case .failed(let error):
+                self.lock.lock(); self.startErrorDescription = error.localizedDescription; self.lock.unlock()
                 ProxyState.shared.updateError("启动失败：\(error.localizedDescription)")
                 ProxyState.shared.setRunning(false)
                 self.stop()
+            default:
+                break
             }
         }
         newListener.newConnectionHandler = { [weak self] connection in
@@ -90,6 +102,7 @@ final class HTTPProxyServer {
     func stop() {
         lock.lock()
         running = false
+        listenerReady = false
         generation += 1
         let connections = trackedConnections
         trackedConnections.removeAll()

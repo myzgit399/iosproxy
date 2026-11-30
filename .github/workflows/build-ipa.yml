@@ -16,7 +16,10 @@ jobs:
         run: xcodebuild -version
 
       - name: Run proxy core tests
-        run: swift test --package-path . 2>&1 | tail -40
+        shell: bash
+        run: |
+          set -o pipefail
+          swift test --package-path . 2>&1 | tail -60
 
       - name: Build (unsigned, device arm64)
         run: |

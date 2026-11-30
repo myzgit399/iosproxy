@@ -42,21 +42,30 @@ final class ProxyCoreTests: XCTestCase {
         DispatchQueue(label: "test.\(UUID().uuidString)")
     }
 
-    /// Ask the system for a currently free loopback port.
+    /// Ask the system for a currently free loopback port. Waits for the probe
+    /// listener to reach .cancelled so the port is really released before the
+    /// test tries to bind it.
     private func freePort() -> UInt16 {
         let listener = try! NWListener(using: .tcp, on: .any)
-        let sem = DispatchSemaphore(value: 0)
+        let ready = DispatchSemaphore(value: 0)
+        let released = DispatchSemaphore(value: 0)
         let queue = makeQueue()
         var port: UInt16 = 0
         listener.stateUpdateHandler = { state in
-            if case .ready = state {
+            switch state {
+            case .ready:
                 port = listener.port?.rawValue ?? 0
-                sem.signal()
+                ready.signal()
+            case .cancelled, .failed:
+                released.signal()
+            default:
+                break
             }
         }
         listener.start(queue: queue)
-        _ = sem.wait(timeout: .now() + 5)
+        _ = ready.wait(timeout: .now() + 5)
         listener.cancel()
+        _ = released.wait(timeout: .now() + 5)
         return port
     }
 
@@ -150,10 +159,17 @@ final class ProxyCoreTests: XCTestCase {
         return result
     }
 
+    @discardableResult
     private func startProxy(_ port: UInt16) throws -> HTTPProxyServer {
         let proxy = HTTPProxyServer(port: Int(port), allowLan: false) { _ in }
         try proxy.start()
-        Thread.sleep(forTimeInterval: 0.4)   // let the listener reach .ready
+        // Wait until the listening socket is actually bound (or failed).
+        for _ in 0..<50 {
+            if proxy.isListening || !proxy.isRunning { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        XCTAssertTrue(proxy.isListening, "proxy failed to bind on port \(port): \(proxy.startErrorDescription ?? "no error reported")")
+        Thread.sleep(forTimeInterval: 0.2)
         return proxy
     }
 
@@ -269,7 +285,11 @@ final class ProxyCoreTests: XCTestCase {
         let counter = ClientCounter()
         let proxy = HTTPProxyServer(port: Int(proxyPort), allowLan: false) { counter.record($0) }
         try proxy.start()
-        Thread.sleep(forTimeInterval: 0.4)
+        for _ in 0..<50 {
+            if proxy.isListening { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        XCTAssertTrue(proxy.isListening, "proxy failed to bind on port \(proxyPort): \(proxy.startErrorDescription ?? "no error reported")")
         defer { proxy.stop(); origin.listener.cancel() }
 
         _ = talk(port: proxyPort, payload: Data("GET http://127.0.0.1:\(originPort)/ HTTP/1.1\r\nHost: 127.0.0.1:\(originPort)\r\n\r\n".utf8))
