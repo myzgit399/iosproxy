@@ -24,7 +24,7 @@ final class HTTPProxyServer {
     private let queue = DispatchQueue(label: "com.example.proxyserver.proxy", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
-    private var trackedConnections = Set<ObjectIdentifier>()
+    private var trackedConnections = [ObjectIdentifier: NWConnection]()
     private var clientCount = 0
     private var running = false
     private var generation = 0
@@ -98,7 +98,7 @@ final class HTTPProxyServer {
         clientCount = 0
         lock.unlock()
 
-        connections.forEach { $0.cancel() }
+        connections.values.forEach { $0.cancel() }
         onClientsChanged(0)
     }
 
@@ -110,7 +110,7 @@ final class HTTPProxyServer {
     // MARK: - tracking
 
     private func track(_ connection: NWConnection) {
-        lock.lock(); trackedConnections.insert(ObjectIdentifier(connection)); lock.unlock()
+        lock.lock(); trackedConnections[ObjectIdentifier(connection)] = connection; lock.unlock()
     }
 
     private func untrack(_ connection: NWConnection) {
