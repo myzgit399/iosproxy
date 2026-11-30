@@ -270,14 +270,8 @@ final class HTTPProxyServer {
         let close = AtomicCleanup()
         let closeBoth = {
             close.run {
-                // Half-close both directions first, then tear down once the
-                // final messages have actually been sent.
-                self.finishWrite(client) {
-                    self.finishWrite(remote) {
-                        client.cancel()
-                        remote.cancel()
-                    }
-                }
+                self.closeGracefully(client)
+                self.closeGracefully(remote)
             }
         }
         pump(from: remote, to: client, onEnd: closeBoth)
@@ -302,14 +296,22 @@ final class HTTPProxyServer {
         }
     }
 
-    /// Send a zero-length final message (the Network.framework equivalent of
-    /// shutdownOutput) and run `completion` only after it has been handed off,
-    /// so a following cancel() cannot discard the last bytes.
-    private func finishWrite(_ connection: NWConnection, completion: (() -> Void)? = nil) {
-        connection.send(content: Data(),
-                        contentContext: .finalMessage,
+    /// Half-close the write side (the Network.framework equivalent of
+    /// shutdownOutput) and then cancel. `nil` content with `isComplete: true` is
+    /// the documented way to signal end-of-stream; an empty Data() never
+    /// completes, which left client connections hanging open forever.
+    private func closeGracefully(_ connection: NWConnection) {
+        let once = AtomicCleanup()
+        connection.send(content: nil,
+                        contentContext: .defaultMessage,
                         isComplete: true,
-                        completion: .contentProcessed { _ in completion?() })
+                        completion: .contentProcessed { _ in
+                            once.run { connection.cancel() }
+                        })
+        // Safety net: never leave a connection open if the send never reports.
+        queue.asyncAfter(deadline: .now() + 2) {
+            once.run { connection.cancel() }
+        }
     }
 
     // MARK: - plain HTTP
@@ -487,10 +489,8 @@ final class HTTPProxyServer {
                         completion: .contentProcessed { _ in })
         } completion: { [weak self] _ in
             guard let self else { return }
-            self.finishWrite(client) {
-                client.cancel()
-                remote.cancel()
-            }
+            self.closeGracefully(client)
+            remote.cancel()
         }
     }
 
