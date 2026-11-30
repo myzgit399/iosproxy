@@ -29,7 +29,7 @@ print("privacy", priv)
 shutil.copy2(ipa, os.path.join(docs, "ProxyServer.ipa"))
 shutil.copy2(icon, os.path.join(docs, "icon.png"))
 
-base = "https://myzgit399.github.io/iosproxy"
+base = "https://raw.githubusercontent.com/myzgit399/iosproxy/main/docs"
 source = {
     "name": "zw's Proxy",
     "subtitle": "iOS 局域网 HTTP/HTTPS 代理",
@@ -71,8 +71,8 @@ index = """<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><title>ProxyServer AltStore Source</title></head>
 <body><h2>ProxyServer AltStore Source</h2>
 <p>在 AltStore - Settings - Sources - Add Source 添加：</p>
-<pre>https://myzgit399.github.io/iosproxy/apps.json</pre>
-<p>或打开 <a href="altstore://source?url=https%3A%2F%2Fmyzgit399.github.io%2Fiosproxy%2Fapps.json">Add Source 链接</a>。</p>
+<pre>https://raw.githubusercontent.com/myzgit399/iosproxy/main/docs/apps.json</pre>
+<p>或打开 <a href="altstore://source?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmyzgit399%2Fiosproxy%2Fmain%2Fdocs%2Fapps.json">Add Source 链接</a>。</p>
 <p>IPA 直接下载：<a href="ProxyServer.ipa">ProxyServer.ipa</a></p></body></html>
 """
 with open(os.path.join(docs, "index.html"), "w", encoding="utf-8") as f:
