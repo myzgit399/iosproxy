@@ -33,7 +33,7 @@ final class ProxyCoreTests: XCTestCase {
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = makeLoopbackAddress(port: 0)
-        let bound = withSockaddr(&addr) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        let bound = withSockaddr(&addr) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         XCTAssertEqual(bound, 0, "bind probe failed, errno=\(errno)")
 
         var result = sockaddr_in()
@@ -107,7 +107,7 @@ final class ProxyCoreTests: XCTestCase {
             addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
             let rc = withUnsafePointer(to: &addr) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
             guard rc == 0, listen(fd, 8) == 0 else {
