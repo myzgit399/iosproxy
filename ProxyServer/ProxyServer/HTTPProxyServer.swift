@@ -185,6 +185,10 @@ final class HTTPProxyServer {
             }
         }
 
+        // Connections handed over by NWListener are not started automatically;
+        // without this the socket never reads or writes anything.
+        client.start(queue: queue)
+
         let reader = ConnectionReader(connection: client, queue: queue)
         reader.readLine { [weak self] lineResult in
             guard let self else { return }
