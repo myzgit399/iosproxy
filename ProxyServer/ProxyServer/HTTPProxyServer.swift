@@ -46,18 +46,18 @@ final class HTTPProxyServer {
 
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
+
+        let newListener: NWListener
         if allowLan {
-            // Bind all interfaces (0.0.0.0).
-            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host("0.0.0.0"), port: endpointPort
-            )
+            // Listen on every interface (the 0.0.0.0 equivalent).
+            newListener = try NWListener(using: parameters, on: endpointPort)
         } else {
+            // Loopback only.
             parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
                 host: .ipv4(.loopback), port: endpointPort
             )
+            newListener = try NWListener(using: parameters)
         }
-
-        let newListener = try NWListener(using: parameters)
 
         lock.lock()
         listener = newListener
@@ -158,7 +158,6 @@ final class HTTPProxyServer {
             let parts = requestLine.split(whereSeparator: { $0 == " " }).map(String.init)
             guard parts.count >= 2 else {
                 self.replyError(on: client, code: 400, reason: "Bad Request")
-                client.cancel()
                 return
             }
             let method = parts[0].uppercased()
@@ -191,24 +190,32 @@ final class HTTPProxyServer {
             switch result {
             case .failure:
                 self.replyError(on: client, code: 502, reason: "Bad Gateway")
-                client.cancel()
             case .success(let remote):
                 let established = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: iOSProxy/1.0\r\n\r\n"
                 client.send(content: established.latin1Data,
                             contentContext: .defaultMessage,
                             isComplete: false,
-                            completion: .contentProcessed { [weak self] _ in
+                            completion: .contentProcessed { [weak self] sendError in
                                 guard let self else { return }
+                                if sendError != nil {
+                                    client.cancel(); remote.cancel(); return
+                                }
                                 self.queue.async {
-                                    // Forward bytes that arrived together with the
-                                    // CONNECT request before starting the raw pump.
-                                    clientReader.drainRemaining { data in
-                                        remote.send(content: data,
+                                    // Bytes that arrived together with the CONNECT
+                                    // request (e.g. a TLS ClientHello) must reach the
+                                    // remote end before the raw pump takes over.
+                                    let pending = clientReader.takeBuffered()
+                                    if !pending.isEmpty {
+                                        remote.send(content: pending,
                                                     contentContext: .defaultMessage,
                                                     isComplete: false,
-                                                    completion: .contentProcessed { _ in })
-                                    } completion: {
-                                        self.queue.async { self.tunnel(client: client, remote: remote) }
+                                                    completion: .contentProcessed { _ in
+                                                        self.queue.async {
+                                                            self.tunnel(client: client, remote: remote)
+                                                        }
+                                                    })
+                                    } else {
+                                        self.tunnel(client: client, remote: remote)
                                     }
                                 }
                             })
@@ -222,10 +229,14 @@ final class HTTPProxyServer {
         let close = AtomicCleanup()
         let closeBoth = {
             close.run {
-                self.finishWrite(client)
-                self.finishWrite(remote)
-                client.cancel()
-                remote.cancel()
+                // Half-close both directions first, then tear down once the
+                // final messages have actually been sent.
+                self.finishWrite(client) {
+                    self.finishWrite(remote) {
+                        client.cancel()
+                        remote.cancel()
+                    }
+                }
             }
         }
         pump(from: remote, to: client, onEnd: closeBoth)
@@ -250,11 +261,14 @@ final class HTTPProxyServer {
         }
     }
 
-    private func finishWrite(_ connection: NWConnection) {
+    /// Send a zero-length final message (the Network.framework equivalent of
+    /// shutdownOutput) and run `completion` only after it has been handed off,
+    /// so a following cancel() cannot discard the last bytes.
+    private func finishWrite(_ connection: NWConnection, completion: (() -> Void)? = nil) {
         connection.send(content: Data(),
                         contentContext: .finalMessage,
                         isComplete: true,
-                        completion: .contentProcessed { _ in })
+                        completion: .contentProcessed { _ in completion?() })
     }
 
     // MARK: - plain HTTP
@@ -273,7 +287,6 @@ final class HTTPProxyServer {
             guard let components = URLComponents(string: rawURL),
                   let parsedHost = components.host else {
                 replyError(on: client, code: 400, reason: "Bad Request")
-                client.cancel()
                 return
             }
             host = parsedHost
@@ -286,7 +299,6 @@ final class HTTPProxyServer {
         } else {
             guard let authority = hostHeader, !authority.isEmpty else {
                 replyError(on: client, code: 400, reason: "Bad Request: missing Host")
-                client.cancel()
                 return
             }
             let parsed = parseAuthority(authority, defaultPort: 80)
@@ -300,7 +312,6 @@ final class HTTPProxyServer {
             switch result {
             case .failure:
                 self.replyError(on: client, code: 502, reason: "Bad Gateway")
-                client.cancel()
             case .success(let remote):
                 self.forward(method: method, path: path, host: host, port: targetPort,
                              headers: headers, reader: clientReader,
@@ -435,9 +446,10 @@ final class HTTPProxyServer {
                         completion: .contentProcessed { _ in })
         } completion: { [weak self] _ in
             guard let self else { return }
-            self.finishWrite(client)
-            client.cancel()
-            remote.cancel()
+            self.finishWrite(client) {
+                client.cancel()
+                remote.cancel()
+            }
         }
     }
 
@@ -456,23 +468,32 @@ final class HTTPProxyServer {
                                       using: .tcp)
         track(connection)
 
+        // Exactly one of {ready, failed, cancelled, timeout} wins.
+        let once = AtomicCleanup()
+
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + Self.connectTimeout)
-        timer.setEventHandler {
-            if connection.state != .ready { connection.cancel() }
+        timer.setEventHandler { [weak self] in
+            guard connection.state != .ready else { return }
+            self?.untrack(connection)
+            once.run { completion(.failure(ProxyError.timeout)) }
+            connection.cancel()
         }
         timer.resume()
 
-        connection.stateUpdateHandler = { state in
+        connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
                 timer.cancel()
-                completion(.success(connection))
+                once.run { completion(.success(connection)) }
             case .failed(let error):
                 timer.cancel()
-                completion(.failure(error))
+                self?.untrack(connection)
+                once.run { completion(.failure(error)) }
             case .cancelled:
                 timer.cancel()
+                self?.untrack(connection)
+                once.run { completion(.failure(ProxyError.badGateway)) }
             default:
                 break
             }
@@ -482,7 +503,8 @@ final class HTTPProxyServer {
 
     private func parseAuthority(_ authority: String, defaultPort: Int) -> (host: String, port: Int) {
         if authority.hasPrefix("["), let close = authority.firstIndex(of: "]") {
-            let host = String(authority[authority.startIndex...close])
+            // Bracketed IPv6 literal: NWEndpoint.Host wants the bare address.
+            let host = String(authority[authority.index(after: authority.startIndex)..<close])
             let rest = authority[authority.index(after: close)...]
             let portString = rest.hasPrefix(":") ? String(rest.dropFirst()) : ""
             return (host, Int(portString) ?? defaultPort)
@@ -494,7 +516,8 @@ final class HTTPProxyServer {
     }
 
     private func hostWithPort(_ host: String, _ port: Int) -> String {
-        if host.hasPrefix("[") { return "\(host):\(port)" }
+        // IPv6 literals must be bracketed in the Host header.
+        if host.contains(":") { return "[\(host)]:\(port)" }
         return (port == 80 || port == 443) ? host : "\(host):\(port)"
     }
 
@@ -508,7 +531,9 @@ final class HTTPProxyServer {
         client.send(content: head.latin1Data + bytes,
                     contentContext: .finalMessage,
                     isComplete: true,
-                    completion: .contentProcessed { _ in })
+                    completion: .contentProcessed { _ in
+                        client.cancel()
+                    })
     }
 }
 

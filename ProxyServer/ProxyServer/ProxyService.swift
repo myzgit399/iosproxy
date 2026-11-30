@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import UserNotifications
+import AVFoundation
 
 /// Hosts the proxy and keeps it alive in the background, mirroring Android's
 /// foreground service + persistent notification. On iOS the same effect is
@@ -17,6 +18,10 @@ final class ProxyService {
     private var server: HTTPProxyServer?
     private var keepAliveTimer: DispatchSourceTimer?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// Silent audio player. iOS keeps an app with an active `.playback` audio
+    /// session alive indefinitely; this is what actually lets the proxy keep
+    /// listening after the app is backgrounded or the screen locks.
+    private var silentPlayer: AVAudioPlayer?
 
     private init() {
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
@@ -78,32 +83,104 @@ final class ProxyService {
 
     private func beginBackgroundKeepAlive() {
         endBackgroundKeepAlive()
+
+        // 1. Audio session + silent loop = the app is not suspended while the
+        //    proxy is running (requires the `audio` background mode).
+        activateSilentAudio()
+
+        // 2. Also hold a background task so the first ~30s after backgrounding
+        //    are covered even if audio fails to start (e.g. another app owns
+        //    the audio route).
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ProxyServer") { [weak self] in
-            self?.endBackgroundKeepAlive()
+            self?.expireBackgroundTask()
         }
 
+        // 3. Renew the background task periodically as a secondary safety net.
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.schedule(deadline: .now() + 20, repeating: 20)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            if UIApplication.shared.applicationState == .background {
-                UIApplication.shared.endBackgroundTask(self.backgroundTask)
-                self.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ProxyServer") { [weak self] in
-                    self?.endBackgroundKeepAlive()
-                }
+            guard UIApplication.shared.applicationState == .background else { return }
+            self.expireBackgroundTask()
+            self.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ProxyServer") { [weak self] in
+                self?.expireBackgroundTask()
             }
+            // Re-assert the audio session after an interruption or route change.
+            if self.silentPlayer?.isPlaying != true { self.activateSilentAudio() }
         }
         timer.resume()
         keepAliveTimer = timer
     }
 
-    private func endBackgroundKeepAlive() {
-        keepAliveTimer?.cancel()
-        keepAliveTimer = nil
+    private func expireBackgroundTask() {
         if backgroundTask != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTask)
             backgroundTask = .invalid
         }
+    }
+
+    private func endBackgroundKeepAlive() {
+        keepAliveTimer?.cancel()
+        keepAliveTimer = nil
+        expireBackgroundTask()
+        deactivateSilentAudio()
+    }
+
+    // MARK: - silent audio keepalive
+
+    private func activateSilentAudio() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+
+            if silentPlayer == nil {
+                // 0.5s of digital silence, looped forever. Amplitude is zero,
+                // so nothing is audible; it only keeps the process alive.
+                let player = try AVAudioPlayer(data: Self.silentWAV())
+                player.numberOfLoops = -1
+                player.volume = 0
+                player.prepareToPlay()
+                silentPlayer = player
+            }
+            silentPlayer?.play()
+        } catch {
+            // Audio is best-effort: the background task still covers ~30s.
+            silentPlayer = nil
+        }
+    }
+
+    private func deactivateSilentAudio() {
+        silentPlayer?.stop()
+        silentPlayer = nil
+        try? AVAudioSession.sharedInstance().setActive(false,
+                                                       options: [.notifyOthersOnDeactivation])
+    }
+
+    /// Minimal 8 kHz / 8-bit mono PCM WAV containing only silence.
+    private static func silentWAV(seconds: Double = 0.5) -> Data {
+        let sampleRate = 8000
+        let sampleCount = Int(Double(sampleRate) * seconds)
+        let dataSize = sampleCount
+        var wav = Data()
+        func le32(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) } }
+        func le16(_ value: UInt16) { withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) } }
+
+        wav.append(contentsOf: Array("RIFF".utf8))
+        le32(UInt32(36 + dataSize))
+        wav.append(contentsOf: Array("WAVE".utf8))
+        wav.append(contentsOf: Array("fmt ".utf8))
+        le32(16)                 // PCM header size
+        le16(1)                  // PCM format
+        le16(1)                  // mono
+        le32(UInt32(sampleRate))
+        le32(UInt32(sampleRate)) // byte rate (8-bit mono)
+        le16(1)                  // block align
+        le16(8)                  // bits per sample
+        wav.append(contentsOf: Array("data".utf8))
+        le32(UInt32(dataSize))
+        wav.append(Data(repeating: 0x80, count: dataSize)) // 8-bit PCM silence
+        return wav
     }
 
     // MARK: - notifications

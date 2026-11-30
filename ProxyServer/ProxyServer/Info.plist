@@ -17,9 +17,10 @@
     <array><string>UIInterfaceOrientationPortrait</string></array>
     <key>UIBackgroundModes</key>
     <array>
-        <string>voip</string>
-        <string>continuous</string>
+        <string>audio</string>
     </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>本应用作为局域网代理服务器运行，需要访问本地网络以便其他设备连接。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key><true/>

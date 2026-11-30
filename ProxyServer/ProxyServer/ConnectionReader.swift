@@ -1,101 +1,95 @@
 import Foundation
 import Network
 
-/// Sequential reader on top of NWConnection. Buffers bytes so HTTP lines,
+/// Sequential reader on top of NWConnection. Bytes are buffered so HTTP lines,
 /// fixed-length bodies and chunked bodies can be parsed exactly like the
 /// Java InputStream implementation in the Android app.
+///
+/// Every `receive` completion appends to `buffer`; callers then re-check the
+/// buffer. Nothing is ever handed back through a return value, so no byte can
+/// be lost between a parse step and the next read.
 final class ConnectionReader {
+    private static let chunkSize = 16 * 1024
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private var buffer = Data()
     private var finished = false
+    private var pendingError: Error?
 
     init(connection: NWConnection, queue: DispatchQueue) {
         self.connection = connection
         self.queue = queue
     }
 
-    /// Delivers the next available bytes (or EOF/error) on `queue`.
-    private func waitForData(_ completion: @escaping (Result<Data, Error>) -> Void) {
-        if !buffer.isEmpty {
-            let chunk = buffer
-            buffer.removeAll(keepingCapacity: true)
-            completion(.success(chunk))
+    /// Pull one more chunk from the socket into `buffer`.
+    private func fill(_ completion: @escaping (Error?) -> Void) {
+        if let error = pendingError {
+            completion(error)
             return
         }
         if finished {
-            completion(.failure(ProxyError.eof))
+            completion(ProxyError.eof)
             return
         }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { completion(.failure(ProxyError.eof)); return }
+        connection.receive(minimumIncompleteLength: 1,
+                           maximumLength: Self.chunkSize) { [weak self] data, _, isComplete, error in
+            guard let self else { completion(ProxyError.eof); return }
             if let data, !data.isEmpty {
-                buffer.append(data)
-                let chunk = buffer
-                buffer.removeAll(keepingCapacity: true)
-                completion(.success(chunk))
+                self.buffer.append(data)
+                completion(nil)
                 return
             }
             if let error {
-                finished = true
-                completion(.failure(error))
+                self.finished = true
+                self.pendingError = error
+                completion(error)
                 return
             }
             if isComplete {
-                finished = true
-                completion(.failure(ProxyError.eof))
+                self.finished = true
+                completion(ProxyError.eof)
                 return
             }
-            waitForData(completion)
+            // No payload and not complete: read again.
+            self.fill(completion)
         }
     }
 
-    /// Hand off the connection to a raw byte pump. Delivers every byte that
-    /// was already buffered or arrives before the next receive is cancelled,
-    /// then stops — no pipelined bytes (e.g. a TLS ClientHello sent together
-    /// with CONNECT) are lost.
-    func drainRemaining(_ onChunk: @escaping (Data) -> Void,
-                        completion: @escaping () -> Void) {
-        func next() {
-            if !buffer.isEmpty {
-                let chunk = buffer
-                buffer.removeAll(keepingCapacity: true)
-                onChunk(chunk)
-            }
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
-                guard let self else { completion(); return }
-                if let data, !data.isEmpty { onChunk(data) }
-                if error != nil || isComplete {
-                    completion()
-                    return
-                }
-                self.queue.async { next() }
-            }
-        }
-        next()
+    /// Hand over any bytes already buffered (e.g. a TLS ClientHello that
+    /// arrived together with a CONNECT request) and clear them. No receive is
+    /// issued, so the connection is free for a raw pump afterwards.
+    func takeBuffered() -> Data {
+        let pending = buffer
+        buffer.removeAll(keepingCapacity: false)
+        return pending
     }
 
     /// Read one CRLF / LF terminated line, without the line ending.
     func readLine(maxLength: Int = 8192, _ completion: @escaping (Result<String, Error>) -> Void) {
-        if let index = buffer.firstIndex(of: 0x0A) {
-            let lineData = buffer.subdata(in: buffer.startIndex..<index)
-            buffer.removeSubrange(buffer.startIndex...index)
-            var line = String(bytes: lineData, encoding: .isoLatin1) ?? ""
-            if line.hasSuffix("\r") { line.removeLast() }
-            completion(.success(line))
-            return
-        }
-        if buffer.count >= maxLength {
-            buffer.removeAll(keepingCapacity: true)
-            completion(.failure(ProxyError.badRequest))
-            return
-        }
-        waitForData { [weak self] result in
-            switch result {
-            case .success: self?.readLine(maxLength: maxLength, completion)
-            case .failure(let error): completion(.failure(error))
+        func attempt() {
+            if let index = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: buffer.startIndex..<index)
+                buffer.removeSubrange(buffer.startIndex...index)
+                var line = String(bytes: lineData, encoding: .isoLatin1) ?? ""
+                if line.hasSuffix("\r") { line.removeLast() }
+                completion(.success(line))
+                return
+            }
+            if buffer.count >= maxLength {
+                buffer.removeAll(keepingCapacity: false)
+                completion(.failure(ProxyError.badRequest))
+                return
+            }
+            fill { [weak self] error in
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    self?.queue.async { attempt() }
+                }
             }
         }
+        attempt()
     }
 
     /// Read request headers until the blank line.
@@ -121,26 +115,32 @@ final class ConnectionReader {
 
     /// Read exactly `length` bytes.
     func readExactly(_ length: Int, _ completion: @escaping (Result<Data, Error>) -> Void) {
+        if length <= 0 {
+            completion(.success(Data()))
+            return
+        }
         var output = Data()
-        output.reserveCapacity(min(max(0, length), 64 * 1024))
-        func next() {
-            let remaining = length - output.count
-            if remaining <= 0 { completion(.success(output)); return }
+        output.reserveCapacity(min(length, 256 * 1024))
+
+        func step() {
             if !buffer.isEmpty {
-                let take = min(remaining, buffer.count)
+                let take = min(length - output.count, buffer.count)
                 output.append(buffer.prefix(take))
                 buffer.removeFirst(take)
-                next()
+            }
+            if output.count >= length {
+                completion(.success(output))
                 return
             }
-            waitForData { [weak self] result in
-                switch result {
-                case .failure(let error): completion(.failure(error))
-                case .success: next()
+            fill { [weak self] error in
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    self?.queue.async { step() }
                 }
             }
         }
-        next()
+        step()
     }
 
     /// Stream everything until the peer closes, without storing it.
@@ -149,24 +149,33 @@ final class ConnectionReader {
         func next() {
             if !buffer.isEmpty {
                 let chunk = buffer
-                buffer.removeAll(keepingCapacity: true)
+                buffer.removeAll(keepingCapacity: false)
                 onChunk(chunk)
             }
-            if finished { completion(nil); return }
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
+            if let error = pendingError {
+                completion(error)
+                return
+            }
+            if finished {
+                completion(nil)
+                return
+            }
+            connection.receive(minimumIncompleteLength: 1,
+                               maximumLength: Self.chunkSize) { [weak self] data, _, isComplete, error in
                 guard let self else { completion(ProxyError.eof); return }
                 if let data, !data.isEmpty { onChunk(data) }
                 if let error {
-                    finished = true
+                    self.finished = true
+                    self.pendingError = error
                     completion(error)
                     return
                 }
                 if isComplete {
-                    finished = true
+                    self.finished = true
                     completion(nil)
                     return
                 }
-                next()
+                self.queue.async { next() }
             }
         }
         next()

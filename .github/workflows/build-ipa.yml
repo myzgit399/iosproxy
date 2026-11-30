@@ -15,6 +15,9 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Run proxy core tests
+        run: swift test --package-path . 2>&1 | tail -40
+
       - name: Build (unsigned, device arm64)
         run: |
           xcodebuild \
